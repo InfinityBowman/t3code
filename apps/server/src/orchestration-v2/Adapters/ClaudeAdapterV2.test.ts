@@ -12194,6 +12194,106 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       ),
   );
 
+  it.effect.each(["process stays", "process exits after", "process exits mid-turn"] as const)(
+    "a failed turn keeps its background tasks only while its process lives: %s",
+    (outcome) =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarness;
+        const now = yield* DateTime.now;
+        const rosterTaskIds = () =>
+          (
+            providerThreadRosterEvents(harness.events).at(-1)?.providerThread
+              .pendingBackgroundTasks ?? []
+          ).map((task) => task.taskId);
+
+        yield* harness.runtime.startTurn(
+          makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now,
+            attemptId: RunAttemptId.make("attempt-claude-failed-turn-roster"),
+            text: "Sleep until the next check in the background.",
+            attachments: [],
+          }),
+        );
+        yield* Queue.offer(
+          harness.sdkMessages,
+          claudeSdkFrame({
+            type: "assistant",
+            message: {
+              model: "claude-sonnet-4-6",
+              id: "msg_failed_turn_background_command",
+              type: "message",
+              role: "assistant",
+              content: [
+                {
+                  type: "tool_use",
+                  id: WAKE_TOOL_USE_ID,
+                  name: "Bash",
+                  input: { command: "sleep 1800", run_in_background: true },
+                },
+              ],
+            },
+            parent_tool_use_id: null,
+            uuid: "failed-turn-background-command",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
+        yield* Queue.offer(harness.sdkMessages, wakeTaskStarted);
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "system",
+            subtype: "background_tasks_changed",
+            tasks: [{ task_id: WAKE_TASK_ID, task_type: "local_bash", description: "Sleep" }],
+            uuid: "00000000-0000-4000-8000-000000000221",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
+        // The roster reaches the provider thread when the turn settles.
+        assert.isTrue(yield* harness.hasPendingBackgroundWork);
+
+        if (outcome === "process exits mid-turn") {
+          // The settle runs after the exit nulls the query, so the dead process's tasks clear.
+          yield* Queue.shutdown(harness.sdkMessages);
+          yield* harness.awaitTerminal(1);
+          assert.equal(harness.terminalEvents()[0]?.status, "failed");
+          assert.notInclude(rosterTaskIds(), WAKE_TASK_ID);
+          assert.isFalse(yield* harness.hasPendingBackgroundWork);
+          return;
+        }
+
+        // An auth error fails the turn; the CLI process and its background shell keep running,
+        // and the SDK sends no new background_tasks_changed until the roster changes.
+        yield* Queue.offer(
+          harness.sdkMessages,
+          makeResultFrame({
+            uuid: "00000000-0000-4000-8000-000000000222",
+            result: "Invalid API key · Please run /login",
+            isError: true,
+            terminalReason: "api_error",
+          }),
+        );
+        yield* harness.awaitTerminal(1);
+        assert.equal(harness.terminalEvents()[0]?.status, "failed");
+        assert.include(rosterTaskIds(), WAKE_TASK_ID);
+        assert.isTrue(yield* harness.hasPendingBackgroundWork);
+        if (outcome === "process stays") return;
+
+        yield* Queue.shutdown(harness.sdkMessages);
+        yield* harness.until(() => !rosterTaskIds().includes(WAKE_TASK_ID));
+        assert.isFalse(yield* harness.hasPendingBackgroundWork);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
   it.effect("holds only the background tasks the agent marks awaited, until they end", () =>
     Effect.gen(function* () {
       const harness = yield* makeWakeHarness;
@@ -14190,10 +14290,21 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           ),
         );
 
-        const rosterBAfterFail = providerThreadRosterEvents(events).findLast(
-          (event) => event.providerThread.id === providerThreadB.id,
-        )?.providerThread.pendingBackgroundTasks;
-        assert.deepEqual(rosterBAfterFail ?? [], []);
+        // Process B still runs B's task after the failed turn; A stays clear.
+        const rosterB = () =>
+          providerThreadRosterEvents(events).findLast(
+            (event) => event.providerThread.id === providerThreadB.id,
+          )?.providerThread.pendingBackgroundTasks ?? [];
+        assert.deepEqual(
+          rosterB().map((task) => task.taskId),
+          [taskB],
+        );
+        assert.isFalse(yield* hasPendingBackgroundWorkForThread(providerThreadA));
+        assert.isTrue(yield* hasPendingBackgroundWorkForThread(providerThreadB));
+
+        // Its exit takes the task with it.
+        yield* Queue.shutdown(processB.queue);
+        yield* changes.until(() => rosterB().length === 0);
         assert.isFalse(yield* hasPendingBackgroundWorkForThread(providerThreadA));
         assert.isFalse(yield* hasPendingBackgroundWorkForThread(providerThreadB));
         assert.isFalse(yield* hasPendingBackgroundWork);

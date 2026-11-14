@@ -9408,12 +9408,18 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 const nativeThreadId =
                   input.context.input.providerThread.nativeThreadRef?.nativeId ?? null;
                 if (nativeThreadId !== null) {
-                  if (input.status !== "completed") {
-                    // Stop cancels Claude's wakeup and an exited process loses it; a failed
-                    // turn on a live process leaves it pending. Process exits null the query first.
-                    if (input.status !== "failed" || (yield* Ref.get(queryContext)) === null) {
-                      scheduledWakeupsByNativeThread.delete(nativeThreadId);
-                    }
+                  // Stop cancels Claude's wakeup and background tasks, and an exited process loses
+                  // them; a failed turn on a live process leaves them running, and the SDK re-sends
+                  // the roster only when it changes. Process exits null the query first, and a
+                  // stopping query is about to exit.
+                  const liveQuery = yield* Ref.get(queryContext);
+                  const liveProcessKeepsWork =
+                    input.status === "failed" &&
+                    liveQuery !== null &&
+                    liveQuery.nativeThreadId === nativeThreadId &&
+                    !liveQuery.stopping;
+                  if (input.status !== "completed" && !liveProcessKeepsWork) {
+                    scheduledWakeupsByNativeThread.delete(nativeThreadId);
                     yield* clearPendingBackgroundTasksForNativeThread(nativeThreadId);
                     yield* clearNativeThreadTaskIdSet(
                       wakeEligibleBackgroundTasksByNativeThread,
