@@ -552,6 +552,70 @@ it.effect("record reads restrict provider histories to delivery identities", () 
   }).pipe(Effect.provide(layerTest)),
 );
 
+it.effect("idle compaction keeps the last real run behind keep-warm pings", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const threadId = yield* addRolledBackRecoveryCandidate("keep-warm-repeat");
+    const now = yield* DateTime.now;
+    const nodeId = NodeId.make("node:keep-warm-repeat");
+    for (const [ordinal, ping] of [
+      [2, false],
+      [3, false],
+      [4, true],
+      [5, true],
+    ] as const) {
+      const runId = RunId.make(`run:keep-warm-repeat:${ordinal}`);
+      yield* store.apply({
+        id: EventId.make(`event:keep-warm-repeat:run-${ordinal}`),
+        type: "run.created",
+        threadId,
+        runId,
+        nodeId,
+        driver,
+        providerInstanceId,
+        occurredAt: now,
+        payload: {
+          id: runId,
+          threadId,
+          ordinal,
+          providerInstanceId,
+          modelSelection,
+          providerThreadId: null,
+          userMessageId: MessageId.make(
+            ping
+              ? `keep-warm:${threadId}:run-${ordinal - 1}`
+              : `message:keep-warm-repeat:${ordinal}`,
+          ),
+          rootNodeId: nodeId,
+          activeAttemptId: null,
+          status: "completed",
+          requestedAt: now,
+          startedAt: now,
+          completedAt: now,
+          checkpointId: null,
+          contextHandoffId: null,
+        },
+      });
+    }
+    const filter = {
+      runStatuses: ["preparing", "starting", "running", "rolled_back"],
+      includeLatestRun: true,
+    } as const;
+    // Two pings in, the run before them still says how long the thread has idled.
+    assert.deepEqual(
+      (yield* store.getThreadRecords(threadId, ["runs"], {
+        ...filter,
+        includeLatestRealRun: true,
+      })).runs.map((run) => run.id),
+      ["run:keep-warm-repeat:rolled-back", "run:keep-warm-repeat:3", "run:keep-warm-repeat:5"],
+    );
+    assert.deepEqual(
+      (yield* store.getThreadRecords(threadId, ["runs"], filter)).runs.map((run) => run.id),
+      ["run:keep-warm-repeat:rolled-back", "run:keep-warm-repeat:5"],
+    );
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("idle compaction filters keep the latest run, live work and the newest usage", () =>
   Effect.gen(function* () {
     const store = yield* ProjectionStore.ProjectionStoreV2;

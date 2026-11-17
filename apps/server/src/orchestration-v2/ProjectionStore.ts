@@ -368,6 +368,8 @@ export interface ProjectionRecordFilter {
   readonly runStatuses?: ReadonlyArray<OrchestrationV2Run["status"]>;
   /** Keeps the thread's highest-ordinal run even when `runStatuses` excludes it. */
   readonly includeLatestRun?: true;
+  /** With `includeLatestRun`, also keeps the latest run that wasn't a keep-warm ping. */
+  readonly includeLatestRealRun?: true;
   readonly providerTurnThreadIds?: ReadonlyArray<ProviderThreadId>;
   /** Only the provider turn whose token usage was updated last. */
   readonly latestProviderTurnUsageOnly?: true;
@@ -3883,7 +3885,18 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                         AND (status <> 'cancelled' OR json_extract(payload_json, '$.startedAt') IS NOT NULL)
                       ORDER BY ordinal DESC
                       LIMIT 1
-                    ))
+                    )
+                    ${
+                      filter.includeLatestRealRun === true
+                        ? sql`OR run_id = (
+                      SELECT run_id FROM orchestration_v2_projection_runs
+                      WHERE thread_id = ${threadId}
+                        AND json_extract(payload_json, '$.userMessageId') NOT LIKE ${KEEP_WARM_MESSAGE_ID_PREFIX + "%"}
+                      ORDER BY ordinal DESC
+                      LIMIT 1
+                    )`
+                        : sql``
+                    })
                     ORDER BY ordinal ASC`
               }
           `

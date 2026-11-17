@@ -79,6 +79,8 @@ export const make = Effect.gen(function* () {
             // items it ignores.
             runStatuses: ["preparing", "starting", "running", "rolled_back"],
             includeLatestRun: true,
+            // After a ping, the run before it says how long the thread has idled, so pings repeat.
+            includeLatestRealRun: true,
             // Without an active provider thread there is no session to compact.
             providerThreadIds: activeProviderThreadIds,
             providerTurnThreadIds: activeProviderThreadIds,
