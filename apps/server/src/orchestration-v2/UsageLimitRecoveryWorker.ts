@@ -240,10 +240,21 @@ export const makeSweep = Effect.gen(function* () {
         thread: (typeof active)[number] | ProjectionStore.ProjectionLimitRecoveryCandidate,
         targetInstanceId: ProviderInstanceId,
         key: string,
-        reason?: "nearlyFull" | "apart",
+        options: {
+          readonly reason?: "nearlyFull" | "apart";
+          /** The key names this tick, so a refused move is tried afresh on the next anyway. */
+          readonly perTick?: true;
+          /**
+           * Off a used-up account: a refusal stops the thread's work, once per this key. Nothing
+           * the work finishes can reach the thread before the reset; a nearly full account still
+           * serves it, so that move waits.
+           */
+          readonly stopKey?: string;
+        } = {},
       ) {
+        const { reason } = options;
         const base = `${thread.id}:${key}`;
-        const refusals = refusedMoves.get(base) ?? 0;
+        const refusals = options.perTick ? 0 : (refusedMoves.get(base) ?? 0);
         const switched = yield* dispatchAll(
           thread.id,
           accountMoveCommands({
@@ -260,19 +271,16 @@ export const makeSweep = Effect.gen(function* () {
           placed.set(thread.id, targetInstanceId);
           return;
         }
-        // A move between turns is keyed on its tick, so it is tried afresh anyway, and a nearly
-        // full account still serves the work it waits for.
-        if (reason !== undefined) return;
-        refusedMoves.set(base, refusals + 1);
-        // A switch waits for background work and refuses a running turn. Off a limit neither can
-        // finish anything the thread could use before the reset, so the move stops them, once,
-        // and a later tick moves it.
-        if (stoppedForMove.has(base)) return;
-        stoppedForMove.add(base);
+        if (!options.perTick) refusedMoves.set(base, refusals + 1);
+        // A switch waits for background work and refuses a running turn; the stop ends them and
+        // a later tick moves the thread.
+        const { stopKey } = options;
+        if (stopKey === undefined || stoppedForMove.has(stopKey)) return;
+        stoppedForMove.add(stopKey);
         yield* threads
           .dispatch({
             type: "thread.stop",
-            commandId: CommandId.make(`account-move-stop:${base}`),
+            commandId: CommandId.make(`account-move-stop:${stopKey}`),
             threadId: thread.id,
             reason: LIMIT_MOVE_STOP_REASON,
             stopDelegatedTasks: false,
@@ -300,7 +308,9 @@ export const makeSweep = Effect.gen(function* () {
           continue;
         const targetInstanceId = pick(thread, thread.providerInstanceId);
         if (targetInstanceId === undefined) continue;
-        yield* move(thread, targetInstanceId, thread.runningRunId);
+        yield* move(thread, targetInstanceId, thread.runningRunId, {
+          stopKey: `${thread.id}:${thread.runningRunId}`,
+        });
       }
       const failed = yield* projections.getLimitRecoveryCandidates({
         now,
@@ -317,7 +327,9 @@ export const makeSweep = Effect.gen(function* () {
           listed ? apartFrom(listed) : [],
         );
         if (targetInstanceId === undefined) continue;
-        yield* move(thread, targetInstanceId, thread.latestRunId);
+        yield* move(thread, targetInstanceId, thread.latestRunId, {
+          stopKey: `${thread.id}:${thread.latestRunId}`,
+        });
       }
       // Threads kept apart that share an account: an idle one moves to an account with room and none of the
       // others, so the move cuts no turn.
@@ -332,7 +344,7 @@ export const makeSweep = Effect.gen(function* () {
           apartAccounts,
         );
         if (targetInstanceId === undefined) continue;
-        yield* move(thread, targetInstanceId, `idle:${nowMs}`, "apart");
+        yield* move(thread, targetInstanceId, `idle:${nowMs}`, { reason: "apart", perTick: true });
       }
       // Only a nearly used-up account moves threads, between turns so no turn is cut; 90% only steers new ones.
       for (const thread of active) {
@@ -349,7 +361,17 @@ export const makeSweep = Effect.gen(function* () {
         if (fullUntil === undefined || !longLimit(thread.providerInstanceId, fullUntil)) continue;
         const targetInstanceId = pick(thread, thread.providerInstanceId);
         if (targetInstanceId === undefined) continue;
-        yield* move(thread, targetInstanceId, `idle:${nowMs}`, "nearlyFull");
+        // An idle thread on a used-up account, as one whose failed turn a later run replaced.
+        const usedUpUntil =
+          provider && poolAccountBlockedUntil(provider, thread.modelSelection.model, nowMs);
+        yield* move(
+          thread,
+          targetInstanceId,
+          `idle:${nowMs}`,
+          usedUpUntil !== undefined && longLimit(thread.providerInstanceId, usedUpUntil)
+            ? { perTick: true, stopKey: `${thread.id}:used-up:${usedUpUntil}` }
+            : { reason: "nearlyFull", perTick: true },
+        );
       }
     }
     if (yield* due.isIdle(nowMs)) return;

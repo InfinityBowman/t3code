@@ -220,6 +220,28 @@ it.effect("stops a thread's work once when it holds up a move off a limit, then 
   }),
 );
 
+it.effect("stops an idle thread's work once when it holds up a move off a used-up account", () =>
+  Effect.gen(function* () {
+    // As after a restart, when a run that reattached the thread replaced its failed turn.
+    const dispatched = yield* sweepOnce({
+      aResetsAt: "2026-10-19T19:00:00.000Z",
+      running: false,
+      failed: false,
+      refuseSwitches: 2,
+      sweeps: 3,
+    });
+    assert.deepEqual(
+      dispatched.map((command) => command.type),
+      ["provider.switch", "thread.stop", "provider.switch", "provider.switch", "message.dispatch"],
+    );
+    const message = dispatched.at(-1);
+    assert.match(
+      message?.type === "message.dispatch" ? message.text : "",
+      /reached its usage limit/,
+    );
+  }),
+);
+
 it.effect("waits for work to finish before moving a thread off a nearly full account", () =>
   Effect.gen(function* () {
     const dispatched = yield* sweepOnce({
