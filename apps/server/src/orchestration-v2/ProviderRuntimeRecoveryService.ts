@@ -191,8 +191,14 @@ function latestStartedRun(
   );
 }
 
-// ps dates a process to the whole second, so it can read up to a second late.
-const PROCESS_START_GRAIN_MS = 1_000;
+// ps dates a process to the whole second, so it can read up to a second late, and a turn that opens a session
+// starts before the keeper spawns its process: 150 ms for two delegated tasks on Nov 18, which a 1 s grain cut
+// as the server shut down while their processes ran on.
+const PROCESS_START_GRAIN_MS = 5_000;
+
+/** Whether a run that started at `startedAtMs` runs in the kept process that `ps` dates to `sinceMs`. */
+export const startedInKeptProcess = (startedAtMs: number, sinceMs: number) =>
+  startedAtMs >= sinceMs - PROCESS_START_GRAIN_MS;
 
 /** When the keeper's process for each provider thread's native session started. */
 function keptProcessStarts(
@@ -353,7 +359,7 @@ export const make = Effect.gen(function* () {
         return (
           since !== undefined &&
           startedAt !== null &&
-          DateTime.toEpochMillis(startedAt) >= since - PROCESS_START_GRAIN_MS
+          startedInKeptProcess(DateTime.toEpochMillis(startedAt), since)
         );
       };
       const childHeld =
