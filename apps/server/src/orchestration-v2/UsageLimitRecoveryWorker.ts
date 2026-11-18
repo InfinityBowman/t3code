@@ -28,7 +28,9 @@ import * as ThreadManagement from "./ThreadManagementService.ts";
 // Usage is probed only on demand, so an idle pooled account is re-probed this often to route on.
 const POOL_USAGE_MAX_AGE_MS = 10 * 60 * 1000;
 // A thread between turns leaves an account this full, before a limit would stop it mid-turn.
-const NEARLY_FULL_PERCENT = 99;
+const NEARLY_FULL_PERCENT = 97;
+const LIMIT_MOVE_STOP_REASON =
+  "Stopped to move this thread to another account: this one is at its usage limit.";
 
 const MOVE_TEXT = {
   limit:
@@ -161,10 +163,19 @@ export const makeSweep = Effect.gen(function* () {
 
   const dispatchAll = (threadId: ThreadId, commands: ReadonlyArray<OrchestrationV2Command>) =>
     Effect.forEach(commands, (command) => threads.dispatch(command), { discard: true }).pipe(
+      Effect.as(true),
       Effect.catchCause((cause) =>
-        Effect.logWarning("orchestration-v2.limit-recovery.dispatch-failed", { threadId, cause }),
+        Effect.logWarning("orchestration-v2.limit-recovery.dispatch-failed", {
+          threadId,
+          cause,
+        }).pipe(Effect.as(false)),
       ),
     );
+  // A move's commands are keyed on what it moves for, so a refused one would only replay its
+  // refusal: each refusal gives the next try a new key.
+  const refusedMoves = new Map<string, number>();
+  // Moves off a limit whose refusal already stopped the thread's work.
+  const stoppedForMove = new Set<string>();
 
   const poolSnapshots = Effect.fn("UsageLimitRecoveryWorker.poolSnapshots")(function* (
     pool: ReadonlyArray<ProviderInstanceId>,
@@ -231,18 +242,49 @@ export const makeSweep = Effect.gen(function* () {
         key: string,
         reason?: "nearlyFull" | "apart",
       ) {
-        yield* dispatchAll(
+        const base = `${thread.id}:${key}`;
+        const refusals = refusedMoves.get(base) ?? 0;
+        const switched = yield* dispatchAll(
           thread.id,
           accountMoveCommands({
             threadId: thread.id,
             modelSelection: thread.modelSelection,
             targetInstanceId,
-            key,
+            key: refusals === 0 ? key : `${key}:retry:${refusals}`,
             ...(reason === undefined ? {} : { reason }),
           }),
         );
         moved.add(thread.id);
-        placed.set(thread.id, targetInstanceId);
+        // A move that went through keeps its key, so a repeat replays it rather than moving again.
+        if (switched) {
+          placed.set(thread.id, targetInstanceId);
+          return;
+        }
+        // A move between turns is keyed on its tick, so it is tried afresh anyway, and a nearly
+        // full account still serves the work it waits for.
+        if (reason !== undefined) return;
+        refusedMoves.set(base, refusals + 1);
+        // A switch waits for background work and refuses a running turn. Off a limit neither can
+        // finish anything the thread could use before the reset, so the move stops them, once,
+        // and a later tick moves it.
+        if (stoppedForMove.has(base)) return;
+        stoppedForMove.add(base);
+        yield* threads
+          .dispatch({
+            type: "thread.stop",
+            commandId: CommandId.make(`account-move-stop:${base}`),
+            threadId: thread.id,
+            reason: LIMIT_MOVE_STOP_REASON,
+            stopDelegatedTasks: false,
+          })
+          .pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("orchestration-v2.limit-recovery.stop-failed", {
+                threadId: thread.id,
+                cause,
+              }),
+            ),
+          );
       });
       // A limit that lifts soon is waited out; a long one moves the thread to an account with room.
       const longLimit = (current: ProviderInstanceId, resetMs: number) =>

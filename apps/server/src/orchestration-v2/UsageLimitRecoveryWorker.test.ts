@@ -67,10 +67,14 @@ const sweepOnce = (input: {
   readonly failed: boolean;
   // A thread kept apart from this one, on B.
   readonly apartOnB?: boolean;
+  // Refuses this many account switches, as for background work, before taking one.
+  readonly refuseSwitches?: number;
+  readonly sweeps?: number;
 }) =>
   Effect.gen(function* () {
     yield* TestClock.setTime(now);
     const dispatched: Array<OrchestrationV2Command> = [];
+    let refused = 0;
     const candidate = {
       id: threadId,
       providerInstanceId: a,
@@ -127,9 +131,13 @@ const sweepOnce = (input: {
       Layer.mock(Orchestrator.OrchestratorV2)({ streamDomainEvents: Stream.empty }),
       Layer.mock(ThreadManagement.ThreadManagementService)({
         dispatch: (command) =>
-          Effect.sync(() => {
+          Effect.suspend(() => {
             dispatched.push(command as OrchestrationV2Command);
-            return { sequence: dispatched.length, storedEvents: [] };
+            if (command.type === "provider.switch" && refused < (input.refuseSwitches ?? 0)) {
+              refused += 1;
+              return Effect.die(new Error("still running background work"));
+            }
+            return Effect.succeed({ sequence: dispatched.length, storedEvents: [] });
           }),
       }),
     );
@@ -137,7 +145,9 @@ const sweepOnce = (input: {
       Effect.provide(layer),
       Effect.scoped,
     );
-    yield* sweep().pipe(Effect.provide(layer));
+    for (let index = 0; index < (input.sweeps ?? 1); index++) {
+      yield* sweep().pipe(Effect.provide(layer));
+    }
     return dispatched;
   });
 
@@ -187,6 +197,46 @@ it.effect("moves a thread whose turn failed on a long limit and starts it again"
   }),
 );
 
+it.effect("stops a thread's work once when it holds up a move off a limit, then moves it", () =>
+  Effect.gen(function* () {
+    const dispatched = yield* sweepOnce({
+      aResetsAt: "2026-10-19T19:00:00.000Z",
+      running: false,
+      failed: true,
+      refuseSwitches: 2,
+      sweeps: 3,
+    });
+    assert.deepEqual(
+      dispatched.map((command) => command.type),
+      ["provider.switch", "thread.stop", "provider.switch", "provider.switch", "message.dispatch"],
+    );
+    const stop = dispatched[1];
+    assert.equal(stop?.type === "thread.stop" && stop.stopDelegatedTasks, false);
+    // A refused command replays its refusal, so each try has its own.
+    const ids = dispatched
+      .filter((command) => command.type === "provider.switch")
+      .map((command) => command.commandId);
+    assert.equal(new Set(ids).size, 3);
+  }),
+);
+
+it.effect("waits for work to finish before moving a thread off a nearly full account", () =>
+  Effect.gen(function* () {
+    const dispatched = yield* sweepOnce({
+      aResetsAt: "2026-10-19T19:00:00.000Z",
+      aUsed: 98,
+      running: false,
+      failed: false,
+      refuseSwitches: 2,
+      sweeps: 3,
+    });
+    assert.deepEqual(
+      dispatched.map((command) => command.type),
+      ["provider.switch", "provider.switch", "provider.switch", "message.dispatch"],
+    );
+  }),
+);
+
 it.effect("waits out a limit that lifts within half an hour", () =>
   Effect.gen(function* () {
     const dispatched = yield* sweepOnce({
@@ -202,10 +252,10 @@ it.effect("moves a thread off a nearly used-up account between turns, never cutt
   Effect.gen(function* () {
     const at = (aUsed: number, running: boolean) =>
       sweepOnce({ aResetsAt: "2026-10-19T19:00:00.000Z", aUsed, running, failed: false });
-    assert.deepEqual(yield* at(99, true), []);
-    // 97% would pass the 90% room by the reset, but a projection never moves a thread.
-    assert.deepEqual(yield* at(97, false), []);
-    const [switched, message] = yield* at(99, false);
+    assert.deepEqual(yield* at(97, true), []);
+    // 96% would pass the 90% room by the reset, but a projection never moves a thread.
+    assert.deepEqual(yield* at(96, false), []);
+    const [switched, message] = yield* at(97, false);
     assert.equal(switched?.type === "provider.switch" && switched.modelSelection.instanceId, b);
     assert.match(
       message?.type === "message.dispatch" ? message.text : "",
