@@ -6,16 +6,18 @@
  * own child.
  */
 import * as NodeChildProcess from "node:child_process";
-import { EventEmitter } from "node:events";
-import * as fs from "node:fs";
-import * as net from "node:net";
-import { Writable } from "node:stream";
+import * as NodeEvents from "node:events";
+import * as NodeFS from "node:fs";
+import * as NodeNet from "node:net";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeStream from "node:stream";
 
 import type { SpawnedProcess, SpawnOptions } from "@anthropic-ai/claude-agent-sdk";
 
 export function claudeKeeperSocket(): string | undefined {
   const socket = process.env.T3CODE_CLAUDE_KEEPER_SOCKET?.trim();
-  return socket === undefined || socket === "" || !fs.existsSync(socket) ? undefined : socket;
+  return socket === undefined || socket === "" || !NodeFS.existsSync(socket) ? undefined : socket;
 }
 
 // Set once the server starts shutting down: closing its queries then only drops their connections, so the
@@ -26,7 +28,7 @@ export function detachClaudeKeeperClients(): void {
 }
 
 function sendControl(socketPath: string, message: Record<string, unknown>): void {
-  const socket = net.connect(socketPath);
+  const socket = NodeNet.connect(socketPath);
   socket.on("error", () => {});
   socket.end(JSON.stringify(message) + "\n");
 }
@@ -42,7 +44,7 @@ export function stopClaudeKeeperSession(socketPath: string, key: string): void {
  */
 export function listClaudeKeeperSessions(socketPath: string): Promise<ReadonlyMap<string, number>> {
   return new Promise((resolve) => {
-    const socket = net.connect(socketPath);
+    const socket = NodeNet.connect(socketPath);
     let answer = "";
     socket.setEncoding("utf8");
     socket.on("data", (chunk: string) => (answer += chunk));
@@ -103,6 +105,52 @@ export function claudeKeeperSessionsAtStartup(): Promise<ReadonlyMap<string, num
   return sessionsAtStartup;
 }
 
+// The account a Claude process runs on is its config dir; without one, Claude uses ~/.claude.
+const accountOf = (env: Record<string, string | undefined> | undefined) =>
+  env?.CLAUDE_CONFIG_DIR ?? NodePath.join(NodeOS.homedir(), ".claude");
+
+/** The account of the keeper's live process for `key`, read from its environment; undefined if none. */
+function keeperAccount(socketPath: string, key: string): Promise<string | undefined> {
+  return new Promise((resolve) => {
+    const socket = NodeNet.connect(socketPath);
+    let answer = "";
+    socket.setEncoding("utf8");
+    socket.on("data", (chunk: string) => (answer += chunk));
+    socket.on("error", () => resolve(undefined));
+    socket.on("close", () => {
+      let pid: number | undefined;
+      try {
+        pid = (JSON.parse(answer) as Array<{ readonly key: string; readonly pid: number }>).find(
+          (entry) => entry.key === key,
+        )?.pid;
+      } catch {}
+      if (pid === undefined) return resolve(undefined);
+      // `ps eww` appends the environment to the command line on macOS and Linux alike.
+      NodeChildProcess.execFile(
+        "ps",
+        ["eww", "-o", "command=", "-p", String(pid)],
+        (error, stdout) => {
+          if (error !== null || stdout.trim() === "") return resolve(undefined);
+          const match = /(?:^|\s)CLAUDE_CONFIG_DIR=(\S+)/.exec(stdout);
+          resolve(match?.[1] ?? accountOf(undefined));
+        },
+      );
+    });
+    socket.end(JSON.stringify({ op: "list" }) + "\n");
+  });
+}
+
+/** Ends the keeper's process for `key`; resolves once the keeper has dropped it, so an attach then starts anew. */
+function endKeeperSession(socketPath: string, key: string): Promise<void> {
+  return new Promise((resolve) => {
+    const socket = NodeNet.connect(socketPath);
+    socket.on("error", () => resolve());
+    socket.on("close", () => resolve());
+    socket.resume();
+    socket.end(JSON.stringify({ op: "kill", key, signal: "SIGTERM" }) + "\n");
+  });
+}
+
 const reattached = new Set<string>();
 /** True the first time this server opens a session the keeper held at its start. */
 export async function takeClaudeKeeperReattach(key: string): Promise<boolean> {
@@ -117,21 +165,31 @@ export async function takeClaudeKeeperReattach(key: string): Promise<boolean> {
  */
 export function spawnThroughClaudeKeeper(socketPath: string, key: string) {
   return (options: SpawnOptions): SpawnedProcess => {
-    const socket = net.connect({ path: socketPath, allowHalfOpen: true });
-    const events = new EventEmitter();
+    const socket = NodeNet.connect({ path: socketPath, allowHalfOpen: true });
+    const events = new NodeEvents.EventEmitter();
     let exitCode: number | null = null;
     let signalCode: NodeJS.Signals | null = null;
     let killed = false;
-    socket.write(
-      JSON.stringify({
-        op: "attach",
-        key,
-        command: options.command,
-        args: options.args,
-        cwd: options.cwd,
-        env: options.env,
-      }) + "\n",
-    );
+    // The keeper joins by session id alone, so a process left on the account a thread moved off (as when a
+    // restart came between the move and its turn) would serve the new account's turns at the old one's
+    // limit. That process ends first, and the keeper starts one on this account.
+    const account = accountOf(options.env);
+    const opened = keeperAccount(socketPath, key)
+      .then((held) =>
+        held === undefined || held === account ? undefined : endKeeperSession(socketPath, key),
+      )
+      .then(() => {
+        socket.write(
+          JSON.stringify({
+            op: "attach",
+            key,
+            command: options.command,
+            args: options.args,
+            cwd: options.cwd,
+            env: options.env,
+          }) + "\n",
+        );
+      });
     socket.on("error", (error) => events.emit("error", error));
     // The keeper ends the connection once the process exits.
     socket.on("end", () => socket.destroy());
@@ -146,13 +204,16 @@ export function spawnThroughClaudeKeeper(socketPath: string, key: string) {
     };
     // Its own stream, so the SDK ending stdin closes the session through the keeper instead of half-closing the
     // connection, which a crashing server does too.
-    const stdin = new Writable({
+    const stdin = new NodeStream.Writable({
       write(chunk, _encoding, callback) {
-        socket.write(chunk, callback);
+        // After the attach line, which waits on the account check.
+        void opened.then(() => socket.write(chunk, callback));
       },
       final(callback) {
-        end();
-        callback();
+        void opened.then(() => {
+          end();
+          callback();
+        });
       },
     });
     options.signal?.addEventListener("abort", () => {
