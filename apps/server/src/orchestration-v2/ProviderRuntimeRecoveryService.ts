@@ -1,4 +1,3 @@
-import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
   CommandId,
@@ -42,6 +41,7 @@ import {
   cancelledRosterTaskWork,
   cancelledTurnItemWork,
   mergeRestartCancelledBackgroundWork,
+  latestStartedRun,
   neverStarted,
 } from "./RestartBackgroundNote.ts";
 
@@ -173,23 +173,6 @@ const cancelledItem = (
         completedAt: now,
         updatedAt: now,
       };
-
-function latestStartedRun(
-  projection: ProjectionStore.ProjectionRuntimeRecoveryState,
-  providerThreadId: ProviderThreadId,
-) {
-  return projection.runs.reduce<OrchestrationV2ThreadProjection["runs"][number] | undefined>(
-    (latest, run) =>
-      run.providerThreadId === providerThreadId &&
-      run.status !== "queued" &&
-      run.status !== "rolled_back" &&
-      !neverStarted(run) &&
-      (latest === undefined || runRanAfter(run, latest))
-        ? run
-        : latest,
-    undefined,
-  );
-}
 
 // ps dates a process to the whole second, so it can read up to a second late, and a turn that opens a session
 // starts before the keeper spawns its process: 150 ms for two delegated tasks on Nov 18, which a 1 s grain cut
@@ -869,6 +852,13 @@ export const make = Effect.gen(function* () {
             ) &&
             // A link card waits on the user, not the run, and answers by message.
             candidate.type !== "link_request" &&
+            // The orchestrator queues a steer the provider never reported reading.
+            !(
+              candidate.type === "user_message" &&
+              candidate.status === "pending" &&
+              (candidate.inputIntent === "steer" ||
+                candidate.inputIntent === "promoted_queued_to_steer")
+            ) &&
             (candidate.status === "pending" ||
               candidate.status === "running" ||
               candidate.status === "waiting"),
@@ -1090,7 +1080,7 @@ export const make = Effect.gen(function* () {
         });
       }
       for (const [providerThreadId, work] of cancelledBackgroundWork) {
-        const noteRun = latestStartedRun(projection, providerThreadId);
+        const noteRun = latestStartedRun(projection.runs, providerThreadId);
         if (noteRun === undefined) continue;
         // Use a separate event; stale run snapshots can overwrite intervening lifecycle changes.
         events.push({
