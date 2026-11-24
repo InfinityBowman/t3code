@@ -57,6 +57,7 @@
       "entry": [
         "src/bin.ts!",
         "src/claude-history-worker.ts!",
+        "src/process-launcher.ts!",
         "scripts/cli.ts",
         // The Claude process keeper runs as its own launchd service.
         "scripts/claude-keeper.ts",
