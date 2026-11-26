@@ -153,10 +153,14 @@ export const makeClaudeContinuationGroupKey = Effect.fn("makeClaudeContinuationG
     const path = yield* Path.Path;
     const fileSystem = yield* FileSystem.FileSystem;
     const resolvedHomePath = yield* resolveClaudeHomePath(config, environment);
+    // The key alone uses the real path (upstream's symlinked-home case resolves here too); the spawn keeps the literal
+    // path, which names the Keychain login.
     const transcriptsHome = yield* fileSystem
       .realPath(path.join(resolvedHomePath, "projects"))
       .pipe(
         Effect.map((projects) => path.dirname(projects)),
+        // No `projects` yet: the home's own real path, so a symlinked home still keys as its target.
+        Effect.catch(() => fileSystem.realPath(resolvedHomePath)),
         Effect.orElseSucceed(() => resolvedHomePath),
       );
     return `claude:home:${transcriptsHome}`;

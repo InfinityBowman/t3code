@@ -24,6 +24,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
+import { routineSpan } from "@t3tools/shared/observability";
 
 // Usage is probed only on demand, so an idle pooled account is re-probed this often to route on.
 const POOL_USAGE_MAX_AGE_MS = 10 * 60 * 1000;
@@ -200,7 +201,7 @@ export const makeSweep = Effect.gen(function* () {
     ),
   );
   yield* forkParked(Stream.runForEach(settings.streamChanges, () => due.invalidate));
-  return Effect.fn("UsageLimitRecoveryWorker.sweep")(function* () {
+  return Effect.fn("UsageLimitRecoveryWorker.sweep", { attributes: routineSpan })(function* () {
     const now = yield* DateTime.now;
     const nowMs = DateTime.toEpochMillis(now);
     // Usage moves with time, not events, so the pool is checked every tick.
