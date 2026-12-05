@@ -1,10 +1,15 @@
 import { assert, describe, it } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as Layer from "effect/Layer";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import {
   EnvironmentId,
   EventId,
+  MessageId,
   NodeId,
   type OrchestrationV2DomainEvent,
+  type OrchestrationV2TurnItem,
   type OrchestrationV2ThreadShell,
   ProjectId,
   ProviderInstanceId,
