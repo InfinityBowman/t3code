@@ -1,30 +1,22 @@
-// @effect-diagnostics nodeBuiltinImport:off - a standalone daemon with no Effect runtime, kept small so it rarely restarts.
-// @effect-diagnostics globalDate:off - log timestamps only.
-// @effect-diagnostics globalConsole:off - its log is launchd's stdout file.
+// oxlint-disable effecttsgo/node-builtin-import -- a standalone daemon with no Effect runtime, kept small so it rarely restarts.
+// oxlint-disable effecttsgo/global-date -- log timestamps only.
+// oxlint-disable effecttsgo/global-console -- its log is launchd's stdout file.
 /**
- * Holds Claude CLI processes so they outlive the T3 server: a server restart drops its connections, and the
- * sessions keep running, their output waiting here until the server attaches again.
- *
- * Usage: node apps/server/scripts/claude-keeper.ts <socket path>
- *
- * Each connection starts with one JSON line:
- * - {op:"attach", key, command, args, cwd, env}: joins the live process for `key`, or starts it from the rest.
- *   The connection then carries the process's stdin and stdout; the process's exit closes it.
- * - {op:"kill", key, signal}: signals the process's group.
- * - {op:"list"}: answers one JSON line, [{key, pid}], for the live processes.
- * A connection that drops without one of these leaves its process running.
+ * Keeps Claude CLI processes alive across T3 server restarts: `node claude-keeper.ts <socket path>`. A connection opens with one JSON line:
+ * {op:"attach", key, command, args, cwd, env} joins or starts `key`'s process and carries its stdio; {op:"kill", key, signal}
+ * signals its group; {op:"list"} answers [{key, pid}]. A connection that drops leaves its process running.
  */
-import { spawn, type ChildProcess } from "node:child_process";
-import * as fs from "node:fs";
-import * as net from "node:net";
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodeNet from "node:net";
 
 // Output waiting for a client past this is dropped; a restart takes seconds, so only a stuck server reaches it.
 const MAX_PENDING_BYTES = 64 * 1024 * 1024;
 
 interface Kept {
   readonly key: string;
-  readonly child: ChildProcess;
-  socket: net.Socket | null;
+  readonly child: NodeChildProcess.ChildProcess;
+  socket: NodeNet.Socket | null;
   pending: Array<string>;
   pendingBytes: number;
   partial: string;
@@ -43,7 +35,7 @@ function signalGroup(entry: Kept, signal: NodeJS.Signals) {
 
 function start(key: string, header: Record<string, unknown>): Kept {
   // Its own group, so the MCP servers' children it leaves behind can be killed with it.
-  const child = spawn(String(header.command), header.args as Array<string>, {
+  const child = NodeChildProcess.spawn(String(header.command), header.args as Array<string>, {
     cwd: header.cwd as string | undefined,
     env: header.env as NodeJS.ProcessEnv,
     stdio: ["pipe", "pipe", "ignore"],
@@ -82,7 +74,7 @@ function start(key: string, header: Record<string, unknown>): Kept {
   return entry;
 }
 
-function attach(socket: net.Socket, header: Record<string, unknown>, rest: Buffer) {
+function attach(socket: NodeNet.Socket, header: Record<string, unknown>, rest: Buffer) {
   const key = String(header.key);
   const entry = kept.get(key) ?? start(key, header);
   if (entry.socket !== null && entry.socket !== socket) entry.socket.destroy();
@@ -98,7 +90,7 @@ function attach(socket: net.Socket, header: Record<string, unknown>, rest: Buffe
   });
 }
 
-function control(socket: net.Socket, header: Record<string, unknown>) {
+function control(socket: NodeNet.Socket, header: Record<string, unknown>) {
   const entry = kept.get(String(header.key));
   if (header.op === "list") {
     socket.end(
@@ -117,30 +109,28 @@ function control(socket: net.Socket, header: Record<string, unknown>) {
 }
 
 try {
-  fs.unlinkSync(socketPath);
+  NodeFS.unlinkSync(socketPath);
 } catch {}
-net
-  .createServer({ allowHalfOpen: true }, (socket) => {
-    let header = Buffer.alloc(0);
-    socket.on("error", () => {});
-    const readHeader = (chunk: Buffer) => {
-      header = Buffer.concat([header, chunk]);
-      const newline = header.indexOf(10);
-      if (newline < 0) return;
-      socket.off("data", readHeader);
-      let parsed: Record<string, unknown>;
-      try {
-        parsed = JSON.parse(header.subarray(0, newline).toString("utf8"));
-      } catch {
-        socket.destroy();
-        return;
-      }
-      if (parsed.op === "attach") attach(socket, parsed, header.subarray(newline + 1));
-      else control(socket, parsed);
-    };
-    socket.on("data", readHeader);
-  })
-  .listen(socketPath, () => {
-    fs.chmodSync(socketPath, 0o600);
-    log("listening", socketPath);
-  });
+NodeNet.createServer({ allowHalfOpen: true }, (socket) => {
+  let header = Buffer.alloc(0);
+  socket.on("error", () => {});
+  const readHeader = (chunk: Buffer) => {
+    header = Buffer.concat([header, chunk]);
+    const newline = header.indexOf(10);
+    if (newline < 0) return;
+    socket.off("data", readHeader);
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(header.subarray(0, newline).toString("utf8"));
+    } catch {
+      socket.destroy();
+      return;
+    }
+    if (parsed.op === "attach") attach(socket, parsed, header.subarray(newline + 1));
+    else control(socket, parsed);
+  };
+  socket.on("data", readHeader);
+}).listen(socketPath, () => {
+  NodeFS.chmodSync(socketPath, 0o600);
+  log("listening", socketPath);
+});

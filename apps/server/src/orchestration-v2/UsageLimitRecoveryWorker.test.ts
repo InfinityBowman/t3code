@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - empty temporary Claude homes for the session count.
+// oxlint-disable effecttsgo/node-builtin-import -- empty temporary Claude homes for the session count.
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";

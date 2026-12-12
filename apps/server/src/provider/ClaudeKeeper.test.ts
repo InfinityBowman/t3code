@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - drives the keeper daemon over its socket, as the server does.
+// oxlint-disable effecttsgo/node-builtin-import -- drives the keeper daemon over its socket, as the server does.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import type * as NodeNet from "node:net";

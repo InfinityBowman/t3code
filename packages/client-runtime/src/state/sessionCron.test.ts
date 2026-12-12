@@ -1,4 +1,4 @@
-// @effect-diagnostics globalDate:off -- Fixed local instants keep the next-run assertions deterministic.
+// oxlint-disable effecttsgo/global-date -- Fixed local instants keep the next-run assertions deterministic.
 import { describe, expect, it } from "vite-plus/test";
 
 import { describeCron, nextCronRun } from "./sessionCron.ts";

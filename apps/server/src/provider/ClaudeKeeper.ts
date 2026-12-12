@@ -1,5 +1,5 @@
-// @effect-diagnostics nodeBuiltinImport:off - the SDK's custom spawn contract is Node streams and events.
-// @effect-diagnostics globalDate:off - dates keeper processes from ps, outside any Effect runtime.
+// oxlint-disable effecttsgo/node-builtin-import -- the SDK's custom spawn contract is Node streams and events.
+// oxlint-disable effecttsgo/global-date -- dates keeper processes from ps, outside any Effect runtime.
 /**
  * Client for scripts/claude-keeper.ts, which holds Claude CLI processes so a server restart leaves them running.
  * Set T3CODE_CLAUDE_KEEPER_SOCKET to its socket to launch Claude through it; unset, Claude runs as the server's

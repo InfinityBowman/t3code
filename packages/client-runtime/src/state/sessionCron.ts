@@ -1,4 +1,4 @@
-// @effect-diagnostics globalDate:off -- Cron fields are local wall-clock time, which Date's local accessors read directly.
+// oxlint-disable effecttsgo/global-date -- Cron fields are local wall-clock time, which Date's local accessors read directly.
 // Claude session crons are five-field expressions (minute hour day-of-month month day-of-week)
 // read in the machine's local time.
 
@@ -90,8 +90,11 @@ export function describeCron(schedule: string): string {
   const everyMinutes = /^\*\/(\d+)$/.exec(minute)?.[1];
   const singleMinute = /^\d+$/.test(minute) ? Number(minute) : undefined;
   if (hour === "*" && day === "*" && month === "*" && weekday === "*") {
+    // oxlint-disable-next-line t3code/no-untranslated-copy -- the fork's English cron labels, outside upstream's catalog
     if (minute === "*") return "Every minute";
+    // oxlint-disable-next-line t3code/no-untranslated-copy -- the fork's English cron labels, outside upstream's catalog
     if (everyMinutes !== undefined) return `Every ${everyMinutes} min`;
+    // oxlint-disable-next-line t3code/no-untranslated-copy -- the fork's English cron labels, outside upstream's catalog
     if (singleMinute !== undefined) return `Hourly at :${pad(singleMinute)}`;
   }
   if (singleMinute === undefined || day !== "*" || month !== "*") return schedule;
