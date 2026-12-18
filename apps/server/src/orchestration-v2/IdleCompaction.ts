@@ -18,9 +18,10 @@ const KEEP_WARM_MAX_IDLE_MS = 6 * 60 * 60_000;
 // A ping costs a tenth of the context per cache lifetime: worth it each hour, not every five minutes.
 const KEEP_WARM_MIN_TTL_MS = 60 * 60_000;
 
-// The model may also see a background report that landed with the ping, so it must not drop one.
+// The model may also see a background report that landed with the ping, or work a hook hands it with
+// the ping, so it must not drop either. Hooks match the ping by its opening words; keep them.
 export const KEEP_WARM_TEXT =
-  'Keep-warm ping from T3 to hold the prompt cache: reply with just "ok" and take no action. If a background task reports in with this ping, handle that report as usual instead.';
+  'Keep-warm ping from T3 to hold the prompt cache: reply with just "ok" and take no action, unless a background task reports in or a hook hands you work with this ping. Then handle those as usual.';
 // Marks the ping's message, so its turn never counts as someone's activity.
 export const KEEP_WARM_MESSAGE_ID_PREFIX = "keep-warm:";
 
@@ -129,7 +130,9 @@ export function idleCompactionWindow(
     providerThread?.driver !== "claudeAgent" ||
     providerThread.id !== latestRun.providerThreadId ||
     providerThread.providerInstanceId !== thread.providerInstanceId ||
-    latestRun.providerInstanceId !== thread.providerInstanceId
+    latestRun.providerInstanceId !== thread.providerInstanceId ||
+    // The prompt cache is per model, so compacting on a newly selected model reads cold.
+    latestRun.modelSelection.model !== thread.modelSelection.model
   )
     return null;
   const usage = providerTurns

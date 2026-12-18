@@ -22,6 +22,7 @@ import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAda
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -110,6 +111,7 @@ const sweepOnce = (input: {
       status: "failed",
       lastErrorClass: "usage_limit",
       latestRunId: runId,
+      latestRunModel: modelSelection.model,
       usageLimitResetAt: input.aResetsAt,
       archivedAt: null,
       settledOverride: null,
@@ -118,7 +120,9 @@ const sweepOnce = (input: {
       updatedAt: DateTime.makeUnsafe(now - 60_000),
       limitRecovery: null,
       snoozedUntil: null,
-    } as unknown as ProjectionStore.ProjectionLimitRecoveryCandidate;
+    } as unknown as ProjectionStore.ProjectionLimitRecoveryCandidate & {
+      readonly latestRunModel: string;
+    };
     const layer = Layer.mergeAll(
       ServerSettings.layerTest({
         accountPool: [a, b],
@@ -651,14 +655,25 @@ describe("limitRecoveryCommand arming", () => {
           const service = yield* OrchestratorMcpService.OrchestratorMcpService;
           const orchestrator = yield* Orchestrator.OrchestratorV2;
           const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const eventSink = yield* EventSink.EventSinkV2;
           const parentThreadId = ThreadId.make("thread:task-cancel-limit-parent");
+          // Read the cursor before forking: `streamDomainEvents` reads it only once the fiber
+          // runs, so an event committed in between would be missed and the join would hang.
           const watch = (predicate: (event: OrchestrationV2DomainEvent) => boolean) =>
-            orchestrator.streamDomainEvents.pipe(
-              Stream.filter(predicate),
-              Stream.take(1),
-              Stream.runDrain,
-              Effect.forkScoped,
-            );
+            eventSink
+              .latestSequence()
+              .pipe(
+                Effect.flatMap((afterSequence) =>
+                  orchestrator
+                    .streamDomainEventsFrom(afterSequence)
+                    .pipe(
+                      Stream.filter(predicate),
+                      Stream.take(1),
+                      Stream.runDrain,
+                      Effect.forkScoped,
+                    ),
+                ),
+              );
           const turnRunning = () =>
             watch(
               (event) =>
@@ -694,7 +709,7 @@ describe("limitRecoveryCommand arming", () => {
           yield* Fiber.join(parentRunning);
           const parentRun = (yield* orchestrator.getThreadProjection(parentThreadId)).runs[0]!;
           const childRunning = yield* turnRunning();
-          yield* orchestrator.dispatch({
+          const delegation = {
             type: "delegated_task.request",
             commandId: CommandId.make("delegate"),
             parentThreadId,
@@ -707,7 +722,8 @@ describe("limitRecoveryCommand arming", () => {
             completionWake: "always",
             createdBy: "agent",
             creationSource: "mcp",
-          });
+          } as const;
+          yield* orchestrator.dispatch(delegation);
           yield* worker.drain();
           yield* Fiber.join(childRunning);
           const task = (yield* orchestrator.getThreadProjection(parentThreadId)).subagents[0]!;
@@ -785,8 +801,36 @@ describe("limitRecoveryCommand arming", () => {
           yield* worker.drain();
           yield* sweep;
           if (cancel === "after its limit") cancelled = yield* cancelTask;
+          if (cancel === "never") {
+            const sibling = { ...delegation, commandId: CommandId.make("waiting-sibling") };
+            yield* orchestrator.dispatch(sibling);
+            const siblings = (yield* orchestrator.getThreadProjection(parentThreadId)).subagents;
+            const parked = yield* Deferred.make<void>();
+            const start = yield* worker
+              .runOnce({
+                launchSlot: { capacity: 1, release: Deferred.succeed(parked, undefined) },
+              })
+              .pipe(Effect.forkScoped);
+            yield* Deferred.await(parked);
+            yield* TestClock.adjust("59 seconds");
+            yield* orchestrator.dispatch(sibling);
+            assert.deepEqual(
+              (yield* orchestrator.getThreadProjection(parentThreadId)).subagents.map(
+                (item) => item.id,
+              ),
+              siblings.map((item) => item.id),
+            );
+            assert.lengthOf(turns, 2);
+            yield* service.cancelTask(scope, {
+              taskId: siblings.find((item) => item.id !== task.id)!.id,
+              clientRequestId: "cancel-waiting",
+            });
+            yield* Fiber.join(start);
+            yield* TestClock.adjust("1 second");
+            assert.lengthOf(turns, 2);
+          }
           assert.equal(cancelled, cancelStatus);
-          yield* TestClock.adjust("1 minute");
+          if (cancel !== "never") yield* TestClock.adjust("1 minute");
           yield* sweep;
           const childAfter = yield* orchestrator.getThreadProjection(childThreadId);
           assert.deepEqual(
