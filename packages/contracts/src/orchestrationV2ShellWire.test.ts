@@ -110,6 +110,7 @@ function makeFullThreadShell(
     latestUserAuthoredMessageAt: null,
     hasActionableProposedPlan: false,
     pendingBackgroundTasks: [],
+    sessionCrons: [],
     providerInstanceHistory: [],
     goal: null,
     itemCount: 0,
