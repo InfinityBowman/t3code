@@ -17808,9 +17808,20 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 yield* Ref.get(pendingBackgroundTasksByNativeThread),
                 nativeThreadId,
               );
-              const matched = [...new Set(taskIds)].filter((taskId) => roster.has(taskId));
+              let matched = [...new Set(taskIds)].filter((taskId) => roster.has(taskId));
+              const listed = yield* Ref.get(listedBackgroundTaskIds);
+              if (matched.length === 0 && awaited && !taskIds.some((id) => listed.has(id))) {
+                // Sent beside its launch, the wait names an ID the agent made up. One shell not yet awaited is the one.
+                const marked = taskIdSetForNativeThread(
+                  yield* Ref.get(awaitedBackgroundTasksByNativeThread),
+                  nativeThreadId,
+                );
+                const open = [...roster.values()].filter(
+                  (task) => task.kind !== "subagent" && !marked.has(task.taskId),
+                );
+                if (open.length === 1) matched = [open[0]!.taskId];
+              }
               if (matched.length === 0) {
-                const listed = yield* Ref.get(listedBackgroundTaskIds);
                 if (taskIds.some((taskId) => listed.has(taskId))) {
                   return { matched, unmatchedKind: "finished" as const };
                 }

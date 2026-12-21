@@ -7540,6 +7540,36 @@ describe("ClaudeAdapter background tasks, wakes, ScheduleWakeup, Monitor, Stop &
       }).pipe(Effect.provide(layerAdapterTest)),
   );
 
+  it.effect("takes a wait sent beside its launch as the one unawaited command", () =>
+    Effect.gen(function* () {
+      const h = yield* makeClaudeHarness();
+      const wait = (taskId: string) =>
+        h.runtime.awaitBackgroundTasks!({
+          providerThread: h.providerThread,
+          taskIds: [taskId],
+          awaited: true,
+        });
+      const roster = (ids: ReadonlyArray<string>) =>
+        h.claude.emit(
+          F.bgTasksChanged(
+            ids.map((task_id) => ({ task_id, task_type: "local_bash", description: task_id })),
+          ),
+        );
+      const listed = (n: number) =>
+        h.harness.awaitMatchingEvent(
+          () => rosterEvents(h).at(-1)?.providerThread.pendingBackgroundTasks?.length === n,
+        );
+      yield* h.startTurn("Run the tests.");
+      yield* roster(["b1"]);
+      yield* listed(1);
+      assert.deepStrictEqual((yield* wait("made-up")).matched, ["b1"]);
+      // Two it could mean: refused, as before.
+      yield* roster(["b1", "b2", "b3"]);
+      yield* listed(3);
+      assert.deepStrictEqual((yield* wait("made-up")).matched, []);
+    }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
   it.effect("holds only the background tasks the agent marks awaited, until they end", () =>
     Effect.gen(function* () {
       const h = yield* makeClaudeHarness();
