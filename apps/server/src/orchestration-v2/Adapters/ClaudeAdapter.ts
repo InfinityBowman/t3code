@@ -15884,12 +15884,24 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             // The keeper kept this session's process through a server restart, and with it the background work
             // and crons its provider thread last listed.
             keeperReattachedNativeThreads.add(nativeThreadId);
+            // Listed from sessionCrons below; in the roster they would never end.
+            const kept = (turnInput.providerThread.pendingBackgroundTasks ?? []).filter(
+              (task) => !task.taskId.startsWith(CLAUDE_SESSION_CRON_TASK_PREFIX),
+            );
+            // The wait marks belong in their sets: left on the task, `waiting: false` could never clear them.
             yield* replacePendingBackgroundTasks(
               nativeThreadId,
-              // Listed from sessionCrons below; in the roster they would never end.
-              (turnInput.providerThread.pendingBackgroundTasks ?? []).filter(
-                (task) => !task.taskId.startsWith(CLAUDE_SESSION_CRON_TASK_PREFIX),
-              ),
+              kept.map(({ awaited: _awaited, needsUserAction: _needsUserAction, ...task }) => task),
+            );
+            yield* addTaskIdsToNativeThreadSet(
+              awaitedBackgroundTasksByNativeThread,
+              nativeThreadId,
+              kept.filter((task) => task.awaited === true).map((task) => task.taskId),
+            );
+            yield* addTaskIdsToNativeThreadSet(
+              userActionBackgroundTasksByNativeThread,
+              nativeThreadId,
+              kept.filter((task) => task.needsUserAction === true).map((task) => task.taskId),
             );
             sessionCronsByNativeThread.set(
               nativeThreadId,

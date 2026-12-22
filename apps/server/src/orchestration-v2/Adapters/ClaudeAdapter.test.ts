@@ -117,6 +117,7 @@ import {
   isUnusedClaudeCompaction,
   readClaudeTranscriptText,
 } from "./claudePreparedCompaction.ts";
+import { vi } from "vite-plus/test";
 
 const layerAdapterTest = AdapterHarness.testLayer();
 
@@ -231,6 +232,14 @@ const savedClaudeHome = Effect.fn("ClaudeAdapter.test.savedClaudeHome")(function
   }
   return { CLAUDE_CONFIG_DIR: configDir };
 });
+
+// Sessions the next open finds still held by the keeper, as after a server restart.
+const keeperHeld = vi.hoisted(() => new Set<string>());
+// oxlint-disable-next-line t3code/no-mock-soup-in-tests -- the keeper is a separate process, read once at server start
+vi.mock("../../provider/ClaudeKeeper.ts", async (original) => ({
+  ...(await original<typeof import("../../provider/ClaudeKeeper.ts")>()),
+  takeClaudeKeeperReattach: async (key: string) => keeperHeld.delete(key),
+}));
 
 const makeClaudeHarness = Effect.fn("ClaudeAdapter.test.makeHarness")(function* (
   options: ClaudeHarnessOptions = {},
@@ -7956,6 +7965,51 @@ describe("ClaudeAdapter background tasks, wakes, ScheduleWakeup, Monitor, Stop &
       yield* roster(["b1", "b2", "b3"]);
       yield* listed(3);
       assert.deepStrictEqual((yield* wait("made-up")).matched, []);
+    }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect("clears a wait the keeper carried through a server restart", () =>
+    Effect.gen(function* () {
+      const h = yield* makeClaudeHarness();
+      const carried = {
+        taskId: "b1",
+        kind: "command" as const,
+        description: "Wait for the build",
+        awaited: true as const,
+        needsUserAction: true as const,
+      };
+      keeperHeld.add(NATIVE_SESSION);
+      yield* h.startTurn("Carry on.", {
+        providerThread: { ...h.providerThread, pendingBackgroundTasks: [carried] },
+      });
+      const mark = (awaited: boolean) =>
+        h.runtime.awaitBackgroundTasks!({
+          providerThread: h.providerThread,
+          taskIds: ["b1"],
+          awaited,
+        });
+      const marks = () => h.publishedRoster().map((t) => [t.taskId, t.awaited, t.needsUserAction]);
+      // Another task's roster change still shows the carried wait.
+      yield* h.claude.emit(
+        F.bgTasksChanged(
+          ["b1", "b2"].map((task_id) => ({
+            task_id,
+            task_type: "local_bash",
+            description: task_id,
+          })),
+        ),
+      );
+      yield* h.harness.awaitMatchingEvent(() => h.publishedRoster().length === 2);
+      assert.deepStrictEqual(marks(), [
+        ["b1", true, true],
+        ["b2", undefined, undefined],
+      ]);
+      assert.deepStrictEqual((yield* mark(false)).matched, ["b1"]);
+      yield* h.harness.awaitMatchingEvent(() => h.publishedRoster().every((t) => !t.awaited));
+      assert.deepStrictEqual(marks(), [
+        ["b1", undefined, undefined],
+        ["b2", undefined, undefined],
+      ]);
     }).pipe(Effect.provide(layerAdapterTest)),
   );
 
