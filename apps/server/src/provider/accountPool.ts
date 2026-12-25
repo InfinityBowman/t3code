@@ -1,8 +1,6 @@
-import type {
-  ProviderInstanceId,
-  ServerProvider,
-  ServerProviderUsageWindow,
-} from "@t3tools/contracts";
+import { type ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { type ServerProvider } from "@t3tools/contracts/server";
+import { type ServerProviderUsageWindow } from "@t3tools/contracts/providerUsageLimits";
 
 // An account with any window at this use is skipped while another has room.
 const FULL_PERCENT = 90;

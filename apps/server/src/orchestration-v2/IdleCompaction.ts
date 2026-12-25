@@ -1,8 +1,13 @@
-import { isListedThreadLineage, type OrchestrationV2ThreadProjection } from "@t3tools/contracts";
+import {
+  isListedThreadLineage,
+  type OrchestrationV2ThreadProjection,
+} from "@t3tools/contracts/orchestrationV2";
 import { COMPACTION_SUGGESTION_MIN_TOKENS } from "@t3tools/shared/claudeCompaction";
 import { derivePendingBackgroundWork } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as DateTime from "effect/DateTime";
 import * as Predicate from "effect/Predicate";
+
+import { runOutcome } from "./RestartBackgroundNote.ts";
 
 // Claude Code's idleCompaction defaults to 200K and won't go below 100K. Below
 // that a cold re-read is cheap, so compacting mostly loses context for little
@@ -91,6 +96,7 @@ export function idleCompactionWindow(
   readonly runId: (typeof runs)[number]["id"];
   readonly startMs: number;
   readonly endMs: number;
+  readonly hasNativeBackgroundWork: boolean;
 } | null {
   if (thread.deletedAt !== null || thread.archivedAt !== null) return null;
   if (thread.settledAt !== null || thread.settledOverride === "settled") return null;
@@ -106,11 +112,21 @@ export function idleCompactionWindow(
       (latest, run) => (latest === null || run.ordinal > latest.ordinal ? run : latest),
       null,
     );
-  if (latestRun?.status !== "completed" || latestRun.completedAt === null) return null;
+  // A completed run that lost awaited background work waits for its restart-continuation note.
+  if (latestRun === null || runOutcome(latestRun) !== "completed" || latestRun.completedAt === null)
+    return null;
   const message = messages.find((candidate) => candidate.id === latestRun.userMessageId);
   // Never follow a compaction: one idle spell compacts at most once, and its
   // summary isn't cached yet, so a ping would pay the write coming back pays.
   if (message === undefined || message.text.trim().toLowerCase() === "/compact") return null;
+  // Delegated children report later as their own message, so they never count as native work.
+  const pendingNativeBackgroundWork = derivePendingBackgroundWork({
+    latestRun,
+    runs,
+    providerThreads,
+    turnItems: turnItems.filter((item) => item.type !== "subagent" || item.origin !== "app_owned"),
+    activeProviderThreadId: thread.activeProviderThreadId,
+  });
   if (
     runtimeRequests.some((request) => request.status === "pending") ||
     // A pending merge-back belongs to the user's next message.
@@ -150,6 +166,7 @@ export function idleCompactionWindow(
         ? Date.parse(usage.updatedAt) + usage.promptCacheTtlMs - UNKNOWN_START_MS
         : Number.NaN;
   if (!Number.isFinite(endMs) || nowMs >= endMs) return null;
+  const hasNativeBackgroundWork = pendingNativeBackgroundWork.length > 0;
   const startMs = endMs - LEAD_MS;
   // Background work reports into the next turn and compaction would swallow
   // it, but a ping leaves it to arrive as usual.
@@ -167,7 +184,7 @@ export function idleCompactionWindow(
   if (delegated && !backgroundWork && !(real !== null && scheduledOwnTurn(turnItems, real.id)))
     return null;
   if (!delegated && !backgroundWork && (usage?.usedTokens ?? 0) >= MIN_CONTEXT_TOKENS)
-    return { action: "compact", runId: latestRun.id, startMs, endMs };
+    return { action: "compact", runId: latestRun.id, startMs, endMs, hasNativeBackgroundWork };
   const idleSince = real?.completedAt ?? real?.requestedAt;
   if (
     idleSince === undefined ||
@@ -175,5 +192,5 @@ export function idleCompactionWindow(
     (usage?.promptCacheTtlMs ?? 0) < KEEP_WARM_MIN_TTL_MS
   )
     return null;
-  return { action: "keep_warm", runId: latestRun.id, startMs, endMs };
+  return { action: "keep_warm", runId: latestRun.id, startMs, endMs, hasNativeBackgroundWork };
 }

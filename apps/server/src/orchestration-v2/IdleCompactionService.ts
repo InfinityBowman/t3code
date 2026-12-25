@@ -1,14 +1,10 @@
+import { CommandId, MessageId, type RunId, type ThreadId } from "@t3tools/contracts/baseSchemas";
+import { IDLE_COMPACTION_TEXT, type OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
+import { type ScheduledTask, scheduledTaskThreadMode } from "@t3tools/contracts/scheduledTask";
 import {
-  CommandId,
-  IDLE_COMPACTION_TEXT,
-  MessageId,
   resolveIdleCompaction,
   resolveProjectProviderInstanceEnabled,
-  type OrchestrationV2Run,
-  scheduledTaskThreadMode,
-  type RunId,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -31,6 +27,20 @@ import {
 } from "./IdleCompaction.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ProviderSessionManager from "./ProviderSessionManager.ts";
+
+/** When this task next continues the thread's conversation, or null. */
+function nextRunInThreadMs(task: ScheduledTask, threadId: ThreadId): number | null {
+  if (
+    !task.enabled ||
+    task.threadId !== threadId ||
+    scheduledTaskThreadMode(task) !== "continue" ||
+    task.nextRunAt === null
+  )
+    return null;
+  const nextRunMs = Date.parse(task.nextRunAt);
+  return Number.isFinite(nextRunMs) ? nextRunMs : null;
+}
 
 /**
  * Beta: shortly before an idle Claude thread's prompt cache expires, sends `/compact` or a keep-warm
@@ -45,6 +55,7 @@ export const make = Effect.gen(function* () {
   const providers = yield* ProviderRegistry.ProviderRegistry;
   const scheduledTasks = yield* ScheduledTaskService.ScheduledTaskService;
   const backgroundCompactions = yield* BackgroundCompactions;
+  const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
 
   /** When the scheduled task that sent this run fires again in the same session, or null. */
   const nextScheduledRunMs = Effect.fn("IdleCompactionService.nextScheduledRunMs")(function* (
@@ -56,16 +67,7 @@ export const make = Effect.gen(function* () {
     );
     if (message?.scheduledTaskId === undefined) return null;
     const task = yield* scheduledTasks.findSettled(message.scheduledTaskId);
-    if (
-      task === null ||
-      !task.enabled ||
-      task.threadId !== threadId ||
-      scheduledTaskThreadMode(task) !== "continue" ||
-      task.nextRunAt === null
-    )
-      return null;
-    const nextRunMs = Date.parse(task.nextRunAt);
-    return Number.isFinite(nextRunMs) ? nextRunMs : null;
+    return task === null ? null : nextRunInThreadMs(task, threadId);
   });
 
   const compactWhenDue = Effect.fn("IdleCompactionService.compactWhenDue")(
@@ -109,6 +111,7 @@ export const make = Effect.gen(function* () {
           ],
           {
             messageRunIds: [run.id],
+            turnItemTypes: ["command_execution", "dynamic_tool", "subagent"],
             turnItemStatuses: ["pending", "running", "waiting"],
             // The latest run, active runs that hold background work, and rolled-back runs whose
             // items it ignores.
@@ -164,8 +167,16 @@ export const make = Effect.gen(function* () {
         if (window?.runId !== run.id) return;
         // The next scheduled run would miss the cache, so compact while it is warm. A thread kept
         // warm by pings waits for its window instead: the pings hold the cache until that run.
-        const compactNow =
+        let compactNow =
           window.action === "compact" && nextRunMs !== null && nextRunMs > window.endMs;
+        if (compactNow) {
+          // Another task may still reuse the warm cache.
+          const { tasks } = yield* scheduledTasks.list();
+          compactNow = tasks.every((task) => {
+            const taskRunMs = nextRunInThreadMs(task, threadId);
+            return taskRunMs === null || taskRunMs > window.endMs;
+          });
+        }
         if (!compactNow && recordsMode !== "beforeCacheExpires") return;
         if (!compactNow && nowMs < window.startMs) {
           yield* Effect.sleep(Duration.millis(window.startMs - nowMs));
@@ -187,6 +198,23 @@ export const make = Effect.gen(function* () {
             .settled(records.thread.activeProviderThreadId)
             .pipe(Effect.timeoutOption(Duration.millis(window.endMs - nowMs)));
           if (Option.isNone(waited) || waited.value) continue;
+        }
+        // An owed wake is about to start its own run; a /compact or a ping now would get ahead of it.
+        if (window.hasNativeBackgroundWork) {
+          const providerThread = records.providerThreads.find(
+            (candidate) => candidate.id === records.thread.activeProviderThreadId,
+          );
+          const session =
+            providerThread?.providerSessionId == null
+              ? Option.none()
+              : yield* providerSessions.get(providerThread.providerSessionId);
+          if (
+            providerThread !== undefined &&
+            Option.isSome(session) &&
+            session.value.owesBackgroundWake !== undefined &&
+            (yield* session.value.owesBackgroundWake(providerThread))
+          )
+            return;
         }
         if (window.action === "compact") {
           yield* orchestrator.dispatch({
