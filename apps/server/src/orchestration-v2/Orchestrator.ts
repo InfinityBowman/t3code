@@ -132,6 +132,7 @@ import {
   type PullRequestWatchWake,
 } from "./pullRequestWatch.ts";
 import { outputRequestProblem } from "./runOutput.ts";
+import { ACCOUNT_MOVE_COMMAND_PREFIX } from "../provider/accountPool.ts";
 import { BACKGROUND_WORK_REFUSALS, userFacingDispatchErrorMessage } from "./UserFacingErrors.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import { ServerActivation, withoutParentSpan } from "../serverActivation.ts";
@@ -2248,6 +2249,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     for (const probe of probes) {
       // A failed probe cannot confirm that the work ended.
       if (yield* probe.pipe(Effect.catchCause(() => Effect.succeed(true)))) return true;
+    }
+    return false;
+  });
+
+  /** Whether any session a thread has on an account runs background work, whichever conversation it holds. */
+  const accountHasBackgroundWork = Effect.fnUntraced(function* (
+    projection: Pick<OrchestrationV2ThreadProjection, "providerSessions" | "providerThreads">,
+    providerInstanceId: ProviderInstanceId,
+  ) {
+    for (const session of projection.providerSessions) {
+      if (
+        session.providerInstanceId === providerInstanceId &&
+        session.status !== "stopped" &&
+        session.status !== "error" &&
+        (yield* sessionHasBackgroundWork(session, projection.providerThreads))
+      )
+        return true;
     }
     return false;
   });
@@ -6089,6 +6107,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
       }
     }
+    // The next message ends every session the thread has on the old account, a fresh-session schedule's
+    // too, and is refused while one works. Switching first would leave the thread refusing every message.
+    if (
+      providerSwitchPlan?.instanceChanged === true &&
+      providerSwitchPlan.transition.type === "restart_and_resume"
+    ) {
+      const held = yield* projectionStore
+        .getThreadRecords(command.threadId, ["providerSessions", "providerThreads"], {
+          omitSettledSubagentRecords: true,
+        })
+        .pipe(mapDispatchError(command));
+      if (yield* accountHasBackgroundWork(held, thread.providerInstanceId)) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: BACKGROUND_WORK_REFUSALS.sessionChange,
+        });
+      }
+    }
 
     const now = yield* DateTime.now;
     if (toolOverridesChanged) {
@@ -9796,6 +9833,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       modelSelection = (yield* providerAdapters.list()).includes(tail.instanceId)
         ? tail
         : projection.thread.modelSelection;
+    }
+    // Background work can start on the old account between the pool's switch and its message, which is
+    // then refused, as would be every later send until that work ends. A send that chose no account
+    // stays with the work instead, and the pool moves the thread again once it can. The phone's pick
+    // is no choice (above). The move's own message says it moved, so it must not run here.
+    if (
+      !shouldQueue &&
+      !freshContext &&
+      (command.modelSelection === undefined || command.creationSource === "mobile") &&
+      !command.commandId.startsWith(ACCOUNT_MOVE_COMMAND_PREFIX) &&
+      activeProviderThread !== undefined &&
+      activeProviderThread.providerInstanceId !== modelSelection.instanceId &&
+      accountPool.includes(activeProviderThread.providerInstanceId) &&
+      accountPool.includes(modelSelection.instanceId) &&
+      (yield* accountHasBackgroundWork(projection, activeProviderThread.providerInstanceId))
+    ) {
+      modelSelection = { ...modelSelection, instanceId: activeProviderThread.providerInstanceId };
     }
     yield* ensureGoalCommandSupported(command, command, modelSelection.instanceId);
     // A client send resumes a held queue. Answering a question leaves it paused.

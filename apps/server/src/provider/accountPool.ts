@@ -25,6 +25,9 @@ function liveWindows(provider: ServerProvider, model: string, nowMs: number) {
     );
 }
 
+/** Opens the command id of the message a thread gets once the pool has moved it. */
+export const ACCOUNT_MOVE_COMMAND_PREFIX = "account-move:";
+
 /** When a window at `atPercent` or past it resets (by default, when a used-up account can serve again). */
 export function poolAccountBlockedUntil(
   provider: ServerProvider,

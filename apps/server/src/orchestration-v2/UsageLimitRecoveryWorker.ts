@@ -12,6 +12,7 @@ import * as Stream from "effect/Stream";
 import {
   ACCOUNT_MOVE_MIN_WAIT_MS,
   pickPoolAccount,
+  ACCOUNT_MOVE_COMMAND_PREFIX,
   poolAccountBlockedUntil,
 } from "../provider/accountPool.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -67,7 +68,7 @@ function accountMoveCommands(input: {
     },
     {
       type: "message.dispatch",
-      commandId: CommandId.make(`account-move:${identity}`),
+      commandId: CommandId.make(`${ACCOUNT_MOVE_COMMAND_PREFIX}${identity}`),
       messageId: MessageId.make(`account-move:${identity}`),
       threadId: input.threadId,
       text: MOVE_TEXT[input.reason ?? "limit"] + MOVE_AFTER,
