@@ -147,6 +147,7 @@ import {
   delegatedTaskRuns,
   runOutcome,
 } from "../orchestration-v2/RestartBackgroundNote.ts";
+import { isKeepWarmRun } from "../orchestration-v2/IdleCompaction.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import { placeholderThreadTitle } from "../orchestration-v2/placeholderThreadTitle.ts";
 import { firstLineTitle } from "./firstLineTitle.ts";
@@ -948,12 +949,22 @@ function latestTerminalResultRun(
     )
       supersede(run.restartContinuationOfRunId);
   }
+  // An idle compaction or a keep-warm ping says nothing about the work before it.
+  const compactionMessageIds = new Set(
+    projection.messages.filter((message) => idleCompactionOf(message)).map((message) => message.id),
+  );
+  const housekeepingRunIds = new Set(
+    projection.runs
+      .filter((run) => isKeepWarmRun(run) || compactionMessageIds.has(run.userMessageId))
+      .map((run) => run.id),
+  );
   return projection.runs
     .filter(
       (run) =>
         ThreadManagementService.isTerminalRunStatus(run.status) &&
         !monitorRunIds.has(run.id) &&
         !supersededRunIds.has(run.id) &&
+        !housekeepingRunIds.has(run.id) &&
         run.status !== "rolled_back" &&
         (run.id === delegatedRun?.id || run.startedAt !== null),
     )

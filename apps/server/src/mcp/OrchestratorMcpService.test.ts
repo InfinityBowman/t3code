@@ -635,6 +635,18 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
             startedAt: DateTime.makeUnsafe("2026-10-03T10:02:00Z"),
             completedAt: DateTime.makeUnsafe("2026-10-03T10:05:00Z"),
           }),
+          // Neither an idle compaction nor a keep-warm ping is the task's latest result.
+          ...["idle-compact:mcp-ack", "keep-warm:mcp-ack"].map((userMessageId, index) =>
+            makeRun({
+              id: RunId.make(`run:${userMessageId}`),
+              threadId: childThreadId,
+              ordinal: 3 + index,
+              status: "completed",
+              userMessageId: MessageId.make(userMessageId),
+              startedAt: DateTime.makeUnsafe("2026-10-03T11:00:00Z"),
+              completedAt: DateTime.makeUnsafe("2026-10-03T11:01:00Z"),
+            }),
+          ),
         ],
         contextTransfers: [
           makeContextTransfer({
@@ -645,6 +657,16 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
           }),
         ],
         messages: [
+          makeMessage({
+            id: MessageId.make("idle-compact:mcp-ack"),
+            threadId: childThreadId,
+            runId: RunId.make("run:idle-compact:mcp-ack"),
+            role: "user",
+            text: "/compact",
+            idleCompaction: "beforeCacheExpires",
+            createdAt: DateTime.makeUnsafe("2026-10-03T11:00:00Z"),
+            updatedAt: DateTime.makeUnsafe("2026-10-03T11:00:00Z"),
+          }),
           makeMessage({
             id: MessageId.make("message:mcp-ack-result"),
             threadId: childThreadId,

@@ -492,7 +492,7 @@ describe("keep-warm", () => {
     });
   });
 
-  it("pings a delegated worker only while a background job or its own schedule will wake it, and never compacts it", () => {
+  it("pings a delegated worker only while a background job or its own schedule will wake it, and compacts it only once revisited", () => {
     const worker = records(cache);
     worker.thread = {
       ...worker.thread,
@@ -503,6 +503,9 @@ describe("keep-warm", () => {
       },
     };
     expect(idleCompactionWindow(worker, NOW_MS)).toBeNull();
+    // Messaged again since its first turn, it is a standing role, so it compacts like any thread.
+    const revisited = { ...worker, runs: worker.runs.map((run) => ({ ...run, ordinal: 2 })) };
+    expect(idleCompactionWindow(revisited, NOW_MS)).toMatchObject({ action: "compact" });
     // A cron or wakeup Claude set for itself wakes it too, even past 200k, until it cancels it.
     const tool = (ordinal: number, toolName: string, input: unknown = {}) => ({
       id: `tool-${ordinal}`,

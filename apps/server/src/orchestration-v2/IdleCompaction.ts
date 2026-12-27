@@ -179,12 +179,15 @@ export function idleCompactionWindow(
       activeProviderThreadId: thread.activeProviderThreadId,
     }).length > 0;
   const real = lastRealRun(runs);
-  // A delegated worker's last turn is its parent's result, so it is never compacted, and pinged only while a
-  // background job or a turn it scheduled will wake it: a finished worker is rarely revisited.
-  if (delegated && !backgroundWork && !(real !== null && scheduledOwnTurn(turnItems, real.id)))
-    return null;
-  if (!delegated && !backgroundWork && (usage?.usedTokens ?? 0) >= MIN_CONTEXT_TOKENS)
+  const willWakeItself = backgroundWork || (real !== null && scheduledOwnTurn(turnItems, real.id));
+  // A delegated worker's first turn is its parent's result, so it is never compacted then. One that
+  // has been messaged since is a standing role: left unsettled, it is nearly always woken again.
+  const compactable = !delegated || (real !== null && real.ordinal > 1 && !willWakeItself);
+  if (compactable && !backgroundWork && (usage?.usedTokens ?? 0) >= MIN_CONTEXT_TOKENS)
     return { action: "compact", runId: latestRun.id, startMs, endMs, hasNativeBackgroundWork };
+  // Below that, or on its first turn, a delegated worker is pinged only while a background job or a
+  // turn it scheduled will wake it.
+  if (delegated && !willWakeItself) return null;
   const idleSince = real?.completedAt ?? real?.requestedAt;
   if (
     idleSince === undefined ||
