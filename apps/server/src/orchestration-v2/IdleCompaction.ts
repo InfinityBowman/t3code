@@ -1,12 +1,18 @@
+import type { ProviderThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   isListedThreadLineage,
   type OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts/orchestrationV2";
-import { COMPACTION_SUGGESTION_MIN_TOKENS } from "@t3tools/shared/claudeCompaction";
+import {
+  COMPACTION_SUGGESTION_MIN_TOKENS,
+  resumeCompactionAvailableAtMs,
+} from "@t3tools/shared/claudeCompaction";
 import { derivePendingBackgroundWork } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as DateTime from "effect/DateTime";
 import * as Predicate from "effect/Predicate";
 
+import { isActiveRun } from "./CommandPolicy.ts";
 import { runOutcome } from "./RestartBackgroundNote.ts";
 
 // Claude Code's idleCompaction defaults to 200K and won't go below 100K. Below
@@ -59,6 +65,38 @@ function scheduledOwnTurn(turnItems: IdleCompactionRecords["turnItems"], runId: 
       scheduled = !(Predicate.isObject(item.input) && Reflect.get(item.input, "stop") === true);
   }
   return scheduled;
+}
+
+function latestTokenUsage(
+  providerTurns: OrchestrationV2ThreadProjection["providerTurns"],
+  providerThreadId: ProviderThreadId | null,
+) {
+  return providerTurns
+    .filter((turn) => turn.providerThreadId === providerThreadId && turn.tokenUsage !== undefined)
+    .map((turn) => turn.tokenUsage!)
+    .toSorted((left, right) => Date.parse(right.updatedAt) - Date.parse(left.updatedAt))[0];
+}
+
+/**
+ * A request served fully from cache creates no cache entry and reports no TTL, but it still
+ * refreshes the cache. That expiry is unknown, so it is null. Usage known only from the final
+ * snapshot has a TTL but no request start: it started at most this long before the snapshot.
+ */
+function promptCacheEndMs(usage: ReturnType<typeof latestTokenUsage>): number | null {
+  const endMs =
+    usage?.promptCacheExpiresAt === undefined && usage?.promptCacheTtlMs !== undefined
+      ? Date.parse(usage.updatedAt) + usage.promptCacheTtlMs - UNKNOWN_START_MS
+      : Date.parse(usage?.promptCacheExpiresAt ?? "");
+  return Number.isFinite(endMs) ? endMs : null;
+}
+
+export function isPromptCacheWarm(
+  providerTurns: OrchestrationV2ThreadProjection["providerTurns"],
+  providerThreadId: ProviderThreadId | null,
+  nowMs: number,
+): boolean {
+  const endMs = promptCacheEndMs(latestTokenUsage(providerTurns, providerThreadId));
+  return endMs !== null && nowMs < endMs;
 }
 
 export type IdleCompactionRecords = Pick<
@@ -151,21 +189,9 @@ export function idleCompactionWindow(
     latestRun.modelSelection.model !== thread.modelSelection.model
   )
     return null;
-  const usage = providerTurns
-    .filter((turn) => turn.providerThreadId === providerThread.id && turn.tokenUsage !== undefined)
-    .map((turn) => turn.tokenUsage!)
-    .toSorted((left, right) => Date.parse(right.updatedAt) - Date.parse(left.updatedAt))[0];
-  // A request served fully from cache creates no cache entry and reports no
-  // TTL, but it still refreshes the cache. Treat it as unknown and skip. Usage
-  // known only from the final snapshot has a TTL but no request start: it
-  // started at most this long before the snapshot.
-  const endMs =
-    usage?.promptCacheExpiresAt !== undefined
-      ? Date.parse(usage.promptCacheExpiresAt)
-      : usage?.promptCacheTtlMs !== undefined
-        ? Date.parse(usage.updatedAt) + usage.promptCacheTtlMs - UNKNOWN_START_MS
-        : Number.NaN;
-  if (!Number.isFinite(endMs) || nowMs >= endMs) return null;
+  const usage = latestTokenUsage(providerTurns, providerThread.id);
+  const endMs = promptCacheEndMs(usage);
+  if (endMs === null || nowMs >= endMs) return null;
   const hasNativeBackgroundWork = pendingNativeBackgroundWork.length > 0;
   const startMs = endMs - LEAD_MS;
   // Background work reports into the next turn and compaction would swallow
@@ -196,4 +222,52 @@ export function idleCompactionWindow(
   )
     return null;
   return { action: "keep_warm", runId: latestRun.id, startMs, endMs, hasNativeBackgroundWork };
+}
+
+/**
+ * Whether a client's "When you return" compaction came from a copy of the thread that is behind:
+ * the thread is busy, or the run that ended last left a conversation that is small or still
+ * cached, so an up-to-date client would have sent the message as is. Reads only that run, which a
+ * dispatch always loads; a run without usage, such as a failed compaction, proves nothing.
+ */
+export function isStaleReturnCompaction(
+  {
+    thread,
+    runs,
+    attempts,
+    providerTurns,
+  }: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "attempts" | "providerTurns">,
+  nowMs: number,
+): boolean {
+  if (runs.some((run) => run.status === "queued" || isActiveRun(run))) return true;
+  const latestRun = runs
+    .filter((run) => run.startedAt !== null)
+    .reduce<(typeof runs)[number] | null>(
+      (latest, run) => (latest === null || runRanAfter(run, latest) ? run : latest),
+      null,
+    );
+  // A rewound run's usage describes context the conversation dropped.
+  if (latestRun === null || latestRun.status === "rolled_back") return false;
+  const attemptIds = new Set(
+    attempts.filter((attempt) => attempt.runId === latestRun.id).map((attempt) => attempt.id),
+  );
+  const usage = providerTurns
+    .filter(
+      (turn) =>
+        turn.providerThreadId === thread.activeProviderThreadId &&
+        turn.runAttemptId !== null &&
+        attemptIds.has(turn.runAttemptId),
+    )
+    .flatMap((turn) => (turn.tokenUsage === undefined ? [] : [turn.tokenUsage]))
+    .reduce<(typeof providerTurns)[number]["tokenUsage"]>(
+      (latest, candidate) =>
+        latest === undefined || Date.parse(candidate.updatedAt) >= Date.parse(latest.updatedAt)
+          ? candidate
+          : latest,
+      undefined,
+    );
+  if (usage === undefined) return false;
+  if (usage.usedTokens < MIN_CONTEXT_TOKENS) return true;
+  const availableAt = resumeCompactionAvailableAtMs({ provider: "claudeAgent", ...usage });
+  return availableAt !== null && nowMs < availableAt;
 }
