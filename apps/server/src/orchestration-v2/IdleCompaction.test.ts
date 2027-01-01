@@ -508,6 +508,14 @@ describe("keep-warm", () => {
     // Messaged again since its first turn, it is a standing role, so it compacts like any thread.
     const revisited = { ...worker, runs: worker.runs.map((run) => ({ ...run, ordinal: 2 })) };
     expect(idleCompactionWindow(revisited, NOW_MS)).toMatchObject({ action: "compact" });
+    // Workers settle themselves as each piece of work ends, and are messaged again all the same.
+    const settle = (value: typeof worker) => ({
+      ...value,
+      thread: { ...value.thread, settledOverride: "settled" as const, settledAt: at() },
+    });
+    expect(idleCompactionWindow(settle(revisited), NOW_MS)).toMatchObject({ action: "compact" });
+    expect(idleCompactionWindow(settle(worker), NOW_MS)).toBeNull();
+    expect(idleCompactionWindow(settle(records(cache)), NOW_MS)).toBeNull();
     // A cron or wakeup Claude set for itself wakes it too, even past 200k, until it cancels it.
     const tool = (ordinal: number, toolName: string, input: unknown = {}) => ({
       id: `tool-${ordinal}`,

@@ -137,10 +137,11 @@ export function idleCompactionWindow(
   readonly hasNativeBackgroundWork: boolean;
 } | null {
   if (thread.deletedAt !== null || thread.archivedAt !== null) return null;
-  if (thread.settledAt !== null || thread.settledOverride === "settled") return null;
+  const settled = thread.settledAt !== null || thread.settledOverride === "settled";
   if (thread.snoozedUntil != null && DateTime.toEpochMillis(thread.snoozedUntil) > nowMs)
     return null;
   const delegated = thread.lineage.relationshipToParent === "subagent";
+  if (settled && !delegated) return null;
   // A side chat is never compacted or pinged: it rides beside its main thread.
   if (!delegated && !isListedThreadLineage(thread.lineage)) return null;
   // A removed or steered queued message leaves a cancelled run that never started.
@@ -207,10 +208,12 @@ export function idleCompactionWindow(
   const real = lastRealRun(runs);
   const willWakeItself = backgroundWork || (real !== null && scheduledOwnTurn(turnItems, real.id));
   // A delegated worker's first turn is its parent's result, so it is never compacted then. One that
-  // has been messaged since is a standing role: left unsettled, it is nearly always woken again.
+  // has been messaged since is a standing role: two in three are woken again, settled or not (workers settle
+  // themselves as each piece of work ends), and /compact leaves a settled thread settled.
   const compactable = !delegated || (real !== null && real.ordinal > 1 && !willWakeItself);
   if (compactable && !backgroundWork && (usage?.usedTokens ?? 0) >= MIN_CONTEXT_TOKENS)
     return { action: "compact", runId: latestRun.id, startMs, endMs, hasNativeBackgroundWork };
+  if (settled) return null;
   // Below that, or on its first turn, a delegated worker is pinged only while a background job or a
   // turn it scheduled will wake it.
   if (delegated && !willWakeItself) return null;
