@@ -211,7 +211,7 @@ import {
   unattendedSteerAllowed,
 } from "./CommandPolicy.ts";
 import { CommandReceiptStoreV2, type CommandReceiptV2 } from "./CommandReceiptStore.ts";
-import { idleCompactionWindow, isStaleReturnCompaction } from "./IdleCompaction.ts";
+import { idleCompactionWindow, isKeepWarmRun, isStaleReturnCompaction } from "./IdleCompaction.ts";
 import {
   ContextHandoffServiceV2,
   isHandoffSourceRun,
@@ -10173,20 +10173,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // continue the thread's conversation instead: a cold session, or a handoff to an empty one.
     // A restarted /compact has its own check in continueRestartedRun.
     if (
-      command.restartContinuationOfRunId === undefined &&
-      command.idleCompaction === "beforeCacheExpires" &&
-      (idleCompactionWindow(projection, DateTime.toEpochMillis(yield* DateTime.now)) === null ||
-        conversationProviderThread(projection)?.id !== projection.thread.activeProviderThreadId ||
-        projection.runs.some(
-          (run) =>
-            run.status === "queued" ||
-            isActiveRun(run) ||
-            (run.delegatedCompletion?.disposition === "open" &&
-              run.delegatedCompletion.delivery !== null &&
-              !projection.messages.some(
-                (message) => message.id === run.delegatedCompletion?.delivery?.messageId,
-              )),
-        ))
+      (command.restartContinuationOfRunId === undefined &&
+        command.idleCompaction === "beforeCacheExpires" &&
+        (idleCompactionWindow(projection, DateTime.toEpochMillis(yield* DateTime.now)) === null ||
+          conversationProviderThread(projection)?.id !== projection.thread.activeProviderThreadId ||
+          projection.runs.some(
+            (run) =>
+              run.status === "queued" ||
+              isActiveRun(run) ||
+              (run.delegatedCompletion?.disposition === "open" &&
+                run.delegatedCompletion.delivery !== null &&
+                !projection.messages.some(
+                  (message) => message.id === run.delegatedCompletion?.delivery?.messageId,
+                )),
+          ))) ||
+      // A keep-warm ping would reopen that cold session too.
+      (isKeepWarmRun({ userMessageId: command.messageId }) &&
+        conversationProviderThread(projection)?.id !== projection.thread.activeProviderThreadId)
     ) {
       yield* emit(
         events,

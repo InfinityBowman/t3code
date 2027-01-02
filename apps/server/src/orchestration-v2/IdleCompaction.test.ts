@@ -1155,6 +1155,56 @@ describe("IdleCompactionService", () => {
     }),
   );
 
+  // The ping would reopen the thread's conversation, whose cache is cold, not the schedule's own.
+  it.effect.each([
+    { label: "in the conversation", seed: records, pings: true },
+    { label: "a fresh-session schedule", seed: scheduledFreshRunAfterConversation, pings: false },
+  ] as const)("after a last run $label, a keep-warm ping starting is $pings", (test) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW_MS);
+      const settings = { idleCompaction: "beforeCacheExpires" } as const;
+      const adapterFor = (driver: string) => ({
+        instanceId: ProviderInstanceId.make(driver),
+        driver: ProviderDriverKind.make(driver),
+        getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
+        planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+        openSession: () => Effect.die("no provider session expected"),
+      });
+      const adapters = [adapterFor("claudeAgent"), adapterFor("codex")] as unknown as Parameters<
+        typeof ProviderAdapterRegistry.layerFromAdapters
+      >[0];
+      const runtimeLayer = Layer.mergeAll(
+        ProviderReplayHarness.layerWithRegistry(
+          { name: "keep-warm-conversation" },
+          ProviderAdapterRegistry.layerFromAdapters(adapters),
+          { databaseLayer: SqlitePersistence.layerMemory, runEffectWorker: false, settings },
+        ),
+        ServerSettings.layerTest(settings),
+      );
+      yield* Effect.gen(function* () {
+        const sink = yield* EventSink.EventSinkV2;
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const data = test.seed({ cacheExpiresInMs: 2 * MINUTE_MS });
+        const latestRunId = data.runs.at(-1)!.id;
+        yield* sink.write({ events: seedEventsFromRecords(data, "ping") });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`server:keep-warm:${threadId}:${latestRunId}`),
+          messageId: MessageId.make(`keep-warm:${threadId}:${latestRunId}`),
+          threadId,
+          text: KEEP_WARM_TEXT,
+          attachments: [],
+          createdBy: "agent",
+          creationSource: "server",
+          dispatchMode: { type: "start_immediately" },
+        });
+        const after = yield* projections.getThreadProjection(threadId);
+        expect(after.runs).toHaveLength(data.runs.length + (test.pings ? 1 : 0));
+      }).pipe(Effect.provide(runtimeLayer));
+    }),
+  );
+
   // The client offers this /compact from its own copy of the thread, which is behind while it
   // syncs. A /compact that failed reports no usage, so the conversation is still large and cold.
   it.effect.each([
