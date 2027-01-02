@@ -1,9 +1,8 @@
 import { OrchestrationV2ThreadShellJson } from "@t3tools/contracts/orchestrationV2";
 import * as Effect from "effect/Effect";
-import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
-import { makeJsonRowReader } from "./jsonRowReader.ts";
+import { makeJsonRowReader, memoizeRead } from "./jsonRowReader.ts";
 import { StoredOrchestrationShellSnapshot } from "./orchestrationCache.ts";
 
 const decodeEnvelope = Schema.decodeUnknownEffect(
@@ -38,16 +37,6 @@ const fieldDecoders = Object.entries({
   sessionCrons: Schema.decodeUnknownOption(sessionCrons),
 });
 
-/** Rows mostly repeat these values, so each distinct one is decoded once per cache read. */
-function memoize(decode: (value: unknown) => Option.Option<unknown>) {
-  const decoded = new Map<string, unknown>();
-  return (value: unknown) => {
-    const key = JSON.stringify(value);
-    if (!decoded.has(key)) decoded.set(key, Option.getOrUndefined(decode(value)));
-    return decoded.get(key);
-  };
-}
-
 /**
  * Decodes a parsed stored shell exactly like `StoredOrchestrationShellSnapshot`, but runs the row
  * codec only for rows that are not in the form this app encodes.
@@ -56,7 +45,7 @@ export const decodeStoredShellRows = Effect.fnUntraced(function* (parsed: unknow
   const envelope = yield* decodeEnvelope(parsed);
   const readRow = makeJsonRowReader(
     OrchestrationV2ThreadShellJson,
-    Object.fromEntries(fieldDecoders.map(([name, decode]) => [name, memoize(decode)])),
+    Object.fromEntries(fieldDecoders.map(([name, decode]) => [name, memoizeRead(decode)])),
   );
   const decodeRows = Effect.fnUntraced(function* (rows: ReadonlyArray<unknown>) {
     const decoded: Array<OrchestrationV2ThreadShellJson> = [];

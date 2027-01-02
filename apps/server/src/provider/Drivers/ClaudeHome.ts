@@ -222,27 +222,46 @@ export const readClaudeProjectOAuthToken = Effect.fn("readClaudeProjectOAuthToke
   return undefined;
 });
 
-// Homes whose `projects` folder is the same folder (one links to the other's) hold the same transcripts, so a
-// thread moved between them resumes its own session instead of starting over from a handoff summary.
+// Only keys use the real path: the spawn keeps the literal path, which names the Keychain login.
+const canonicalClaudeHomePath = Effect.fn("canonicalClaudeHomePath")(function* (
+  config: Pick<ClaudeSettings, "homePath">,
+  environment?: NodeJS.ProcessEnv,
+): Effect.fn.Return<string, never, Path.Path | FileSystem.FileSystem> {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const resolvedHomePath = yield* resolveClaudeHomePath(config, environment);
+  return yield* fileSystem
+    .realPath(resolvedHomePath)
+    .pipe(Effect.orElseSucceed(() => resolvedHomePath));
+});
+
+/** Names the login, which lives in the home. Signing in or out stops every session under this key. */
+export const makeClaudeCredentialKey = Effect.fn("makeClaudeCredentialKey")(function* (
+  config: Pick<ClaudeSettings, "homePath">,
+  environment?: NodeJS.ProcessEnv,
+): Effect.fn.Return<string, never, Path.Path | FileSystem.FileSystem> {
+  return `claude:home:${yield* canonicalClaudeHomePath(config, environment)}`;
+});
+
 export const makeClaudeContinuationGroupKey = Effect.fn("makeClaudeContinuationGroupKey")(
   function* (
     config: Pick<ClaudeSettings, "homePath">,
     environment?: NodeJS.ProcessEnv,
   ): Effect.fn.Return<string, never, Path.Path | FileSystem.FileSystem> {
-    const path = yield* Path.Path;
     const fileSystem = yield* FileSystem.FileSystem;
-    const resolvedHomePath = yield* resolveClaudeHomePath(config, environment);
-    // The key alone uses the real path (upstream's symlinked-home case resolves here too); the spawn keeps the literal
-    // path, which names the Keychain login.
-    const transcriptsHome = yield* fileSystem
-      .realPath(path.join(resolvedHomePath, "projects"))
+    const path = yield* Path.Path;
+    // Resuming needs only the session files, so instances whose homes or `projects` folders are linked
+    // to one place can resume each other's sessions even when each keeps its own login.
+    const sessionsPath = yield* fileSystem
+      .realPath(path.join(yield* resolveClaudeHomePath(config, environment), "projects"))
       .pipe(
-        Effect.map((projects) => path.dirname(projects)),
-        // No `projects` yet: the home's own real path, so a symlinked home still keys as its target.
-        Effect.catch(() => fileSystem.realPath(resolvedHomePath)),
-        Effect.orElseSucceed(() => resolvedHomePath),
+        // A new home has no `projects` folder until its first session.
+        Effect.catch(() =>
+          canonicalClaudeHomePath(config, environment).pipe(
+            Effect.map((home) => path.join(home, "projects")),
+          ),
+        ),
       );
-    return `claude:home:${transcriptsHome}`;
+    return `claude:sessions:${sessionsPath}`;
   },
 );
 
